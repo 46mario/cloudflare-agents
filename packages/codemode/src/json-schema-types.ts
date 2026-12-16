@@ -12,6 +12,8 @@ export interface ConversionContext {
   depth: number;
   seen: Set<unknown>;
   maxDepth: number;
+  /** Named types that `$ref`s render as instead of their inlined targets. */
+  aliases?: ReadonlyMap<string, string>;
 }
 
 /**
@@ -43,6 +45,33 @@ function resolveRef(
   if (typeof current === "boolean") return current;
   if (current === null || typeof current !== "object") return null;
   return current as JSONSchema7;
+}
+
+/**
+ * The first description and format along a chain of `$ref`s, starting at the
+ * schema's target.
+ */
+function refDocs(
+  schema: JSONSchema7,
+  root: JSONSchema7
+): { description?: string; format?: string } {
+  const docs: { description?: string; format?: string } = {};
+  const visited = new Set<string>();
+  let node: JSONSchema7Definition | null = schema;
+  while (
+    node &&
+    typeof node === "object" &&
+    node.$ref !== undefined &&
+    !visited.has(node.$ref)
+  ) {
+    visited.add(node.$ref);
+    node = resolveRef(node.$ref, root);
+    if (node && typeof node === "object") {
+      docs.description ??= node.description;
+      docs.format ??= node.format;
+    }
+  }
+  return docs;
 }
 
 /**
@@ -148,8 +177,11 @@ function objectTypeString(
       indent + "    ",
       nextCtx
     );
-    const desc = propSchema.description;
-    const format = propSchema.format;
+    // An aliased reference no longer inlines its target, so document the
+    // property with the target's description and format.
+    const docs = nextCtx.aliases ? refDocs(propSchema, nextCtx.root) : {};
+    const desc = propSchema.description ?? docs.description;
+    const format = propSchema.format ?? docs.format;
 
     if (desc || format) {
       const descText = desc
@@ -245,6 +277,8 @@ export function jsonSchemaToTypeString(
   try {
     // Handle $ref
     if (schema.$ref) {
+      const alias = ctx.aliases?.get(schema.$ref);
+      if (alias) return applyNullable(alias, schema);
       const resolved = resolveRef(schema.$ref, ctx.root);
       if (!resolved) return "unknown";
       return applyNullable(
@@ -349,20 +383,100 @@ export function jsonSchemaToType(
 }
 
 /**
+ * Definitions smaller than this many characters of JSON stay inline: naming
+ * them costs about as much as repeating them.
+ */
+const MIN_ALIAS_DEFINITION_CHARS = 400;
+
+/**
+ * Choose the `$defs`/`definitions` entries to declare as named types: those
+ * referenced at least twice whose JSON is at least
+ * `MIN_ALIAS_DEFINITION_CHARS` long. Names are `typeName` plus the PascalCase
+ * definition name, made unique against `usedNames`, which this adds them to.
+ */
+function selectRefAliases(
+  schema: JSONSchema7,
+  typeName: string,
+  usedNames: Set<string>
+): Map<string, string> {
+  const refCounts = new Map<string, number>();
+  const countRefs = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      for (const item of node) countRefs(item);
+    } else if (node && typeof node === "object") {
+      for (const [key, value] of Object.entries(node)) {
+        if (key === "$ref" && typeof value === "string") {
+          refCounts.set(value, (refCounts.get(value) ?? 0) + 1);
+        } else {
+          countRefs(value);
+        }
+      }
+    }
+  };
+  countRefs(schema);
+
+  const aliases = new Map<string, string>();
+  for (const container of ["$defs", "definitions"]) {
+    const defs = (schema as Record<string, unknown>)[container];
+    if (!defs || typeof defs !== "object") continue;
+    for (const [name, def] of Object.entries(defs)) {
+      const ref = `#/${container}/${name.replace(/~/g, "~0").replace(/\//g, "~1")}`;
+      if ((refCounts.get(ref) ?? 0) < 2) continue;
+      if (JSON.stringify(def).length < MIN_ALIAS_DEFINITION_CHARS) continue;
+      const suffix =
+        toPascalCase(sanitizeToolName(name).replace(/^_+/, "")) || "Definition";
+      const base = `${typeName}${suffix}`;
+      let alias = base;
+      for (let i = 2; usedNames.has(alias); i++) alias = `${base}${i}`;
+      usedNames.add(alias);
+      aliases.set(ref, alias);
+    }
+  }
+  return aliases;
+}
+
+/**
+ * Convert a JSON Schema to a TypeScript type declaration followed by a named
+ * type for each shared definition `selectRefAliases` picks.
+ */
+function jsonSchemaToTypeDeclarations(
+  schema: JSONSchema7,
+  typeName: string,
+  usedNames: Set<string>
+): string {
+  const aliases = selectRefAliases(schema, typeName, usedNames);
+  const render = (target: JSONSchema7Definition, name: string) =>
+    `type ${name} = ${jsonSchemaToTypeString(target, "", {
+      root: schema,
+      depth: 0,
+      seen: new Set(),
+      maxDepth: 20,
+      aliases
+    })}`;
+  const declarations = [render(schema, typeName)];
+  for (const [ref, alias] of aliases) {
+    const target = resolveRef(ref, schema);
+    if (target !== null) declarations.push(render(target, alias));
+  }
+  return declarations.join("\n");
+}
+
+/**
  * Extract field descriptions from a JSON Schema's properties.
  */
 function extractJsonSchemaDescriptions(
-  schema: JSONSchema7
+  schema: JSONSchema7,
+  followRefs = false
 ): Record<string, string> {
   const descriptions: Record<string, string> = {};
   if (schema.properties) {
     for (const [fieldName, propSchema] of Object.entries(schema.properties)) {
-      if (
-        propSchema &&
-        typeof propSchema === "object" &&
-        propSchema.description
-      ) {
-        descriptions[fieldName] = propSchema.description;
+      if (!propSchema || typeof propSchema !== "object") continue;
+      const description =
+        propSchema.description ??
+        (followRefs ? refDocs(propSchema, schema).description : undefined);
+      if (description) {
+        descriptions[fieldName] = description;
       }
     }
   }
@@ -384,6 +498,26 @@ export type JsonSchemaToolDescriptors = Record<
 >;
 
 /**
+ * Options for `generateTypesFromJsonSchema`.
+ */
+export interface GenerateTypesFromJsonSchemaOptions {
+  /**
+   * Declare each large `$defs`/`definitions` entry that a schema references
+   * more than once as a named type, instead of inlining it at every reference.
+   * Recursive definitions then render by name instead of `unknown`. Properties
+   * that reference a named type keep its description and format.
+   * Defaults to `false`.
+   */
+  refAliases?: boolean;
+  /**
+   * Repeat each top-level input property description as an `@param` line on
+   * the tool. The input type already documents each property.
+   * Defaults to `true`.
+   */
+  paramDocs?: boolean;
+}
+
+/**
  * Generate TypeScript type definitions from tool descriptors with JSON Schema.
  * This function has NO dependency on the AI SDK or Zod — it works purely with
  * JSON Schema objects.
@@ -392,20 +526,34 @@ export type JsonSchemaToolDescriptors = Record<
  * definitions, etc.) and don't need the AI SDK.
  */
 export function generateTypesFromJsonSchema(
-  tools: JsonSchemaToolDescriptors
+  tools: JsonSchemaToolDescriptors,
+  options: GenerateTypesFromJsonSchemaOptions = {}
 ): string {
   let availableTools = "";
   let availableTypes = "";
+
+  // Alias names must not collide with any tool's input or output type.
+  const usedNames = new Set<string>();
+  if (options.refAliases) {
+    for (const toolName of Object.keys(tools)) {
+      const typeName = toPascalCase(sanitizeToolName(toolName));
+      usedNames.add(`${typeName}Input`).add(`${typeName}Output`);
+    }
+  }
+  const toType = (schema: JSONSchema7, name: string) =>
+    options.refAliases
+      ? jsonSchemaToTypeDeclarations(schema, name, usedNames)
+      : jsonSchemaToType(schema, name);
 
   for (const [toolName, tool] of Object.entries(tools)) {
     const safeName = sanitizeToolName(toolName);
     const typeName = toPascalCase(safeName);
 
     try {
-      const inputType = jsonSchemaToType(tool.inputSchema, `${typeName}Input`);
+      const inputType = toType(tool.inputSchema, `${typeName}Input`);
 
       const outputType = tool.outputSchema
-        ? jsonSchemaToType(tool.outputSchema, `${typeName}Output`)
+        ? toType(tool.outputSchema, `${typeName}Output`)
         : `type ${typeName}Output = unknown`;
 
       availableTypes += `\n${inputType.trim()}`;
@@ -413,7 +561,11 @@ export function generateTypesFromJsonSchema(
 
       const paramLines = (() => {
         try {
-          const paramDescs = extractJsonSchemaDescriptions(tool.inputSchema);
+          if (options.paramDocs === false) return [];
+          const paramDescs = extractJsonSchemaDescriptions(
+            tool.inputSchema,
+            options.refAliases
+          );
           return Object.entries(paramDescs).map(
             ([fieldName, desc]) => `@param input.${fieldName} - ${desc}`
           );

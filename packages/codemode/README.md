@@ -672,7 +672,7 @@ normalizeCode("```js\nconst x = 1;\nx\n```");
 // "async () => {\nconst x = 1;\nreturn (x)\n}"
 ````
 
-### `generateTypesFromJsonSchema(tools)`
+### `generateTypesFromJsonSchema(tools, options?)`
 
 Generates TypeScript type definitions from tool descriptors with plain JSON Schema. No AI SDK or Zod dependency required.
 
@@ -695,6 +695,11 @@ const types = generateTypesFromJsonSchema({
 // type GetWeatherInput = { city: string }
 // declare const codemode: { getWeather: (input: GetWeatherInput) => Promise<...>; }
 ```
+
+Options:
+
+- `refAliases` (default `false`): declare each large `$defs`/`definitions` entry that a schema references more than once as a named type, such as `CreateInputAddress`, instead of inlining it at every reference. Recursive definitions render by name instead of `unknown`, and properties that reference a named type keep its description and format.
+- `paramDocs` (default `true`): set to `false` to omit the `@param` lines that repeat each top-level input property description already shown on the input type.
 
 ### `generateTypes(tools)` (AI SDK)
 

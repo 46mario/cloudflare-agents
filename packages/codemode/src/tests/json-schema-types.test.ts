@@ -8,7 +8,7 @@
  * double as documentation for the output format.
  */
 import { describe, it, expect } from "vitest";
-import type { JSONSchema7Definition } from "json-schema";
+import type { JSONSchema7, JSONSchema7Definition } from "json-schema";
 import {
   generateTypesFromJsonSchema,
   jsonSchemaToType
@@ -550,5 +550,210 @@ describe("generateTypesFromJsonSchema", () => {
         "}"
       ].join("\n")
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// generateTypesFromJsonSchema — refAliases and paramDocs options
+// ---------------------------------------------------------------------------
+
+describe("generateTypesFromJsonSchema options", () => {
+  // Long enough (400+ characters of JSON) to be worth naming.
+  const address: JSONSchema7 = {
+    type: "object",
+    description: "A postal address",
+    properties: {
+      street: {
+        type: "string",
+        description: "Street name and number, for example 1 Main Street"
+      },
+      city: { type: "string", description: "City or locality name" },
+      region: {
+        type: "string",
+        description: "State, province, or region, where applicable"
+      },
+      postalCode: {
+        type: "string",
+        description: "Postal or ZIP code in the local format"
+      },
+      country: {
+        type: "string",
+        description: "Two-letter ISO 3166-1 country code"
+      }
+    },
+    required: ["street", "city", "country"]
+  };
+
+  const shipment: JSONSchema7 = {
+    type: "object",
+    properties: {
+      from: { $ref: "#/$defs/address" },
+      to: { $ref: "#/$defs/address", description: "Delivery address" },
+      returnTo: { $ref: "#/$defs/address", nullable: true } as JSONSchema7
+    },
+    required: ["from", "to"],
+    $defs: { address }
+  };
+
+  it("declares a large shared definition once as a named type", () => {
+    const result = generateTypesFromJsonSchema(
+      { create_shipment: { description: "Ship", inputSchema: shipment } },
+      { refAliases: true }
+    );
+
+    expect(result).toBe(
+      [
+        "type CreateShipmentInput = {",
+        "    /** A postal address */",
+        "    from: CreateShipmentInputAddress;",
+        "    /** Delivery address */",
+        "    to: CreateShipmentInputAddress;",
+        "    /** A postal address */",
+        "    returnTo?: CreateShipmentInputAddress | null;",
+        "}",
+        "type CreateShipmentInputAddress = {",
+        "    /** Street name and number, for example 1 Main Street */",
+        "    street: string;",
+        "    /** City or locality name */",
+        "    city: string;",
+        "    /** State, province, or region, where applicable */",
+        "    region?: string;",
+        "    /** Postal or ZIP code in the local format */",
+        "    postalCode?: string;",
+        "    /** Two-letter ISO 3166-1 country code */",
+        "    country: string;",
+        "}",
+        "type CreateShipmentOutput = unknown",
+        "",
+        "declare const codemode: {",
+        "\t/**",
+        "\t * Ship",
+        "\t * @param input.from - A postal address",
+        "\t * @param input.to - Delivery address",
+        "\t * @param input.returnTo - A postal address",
+        "\t */",
+        "\tcreate_shipment: (input: CreateShipmentInput) => Promise<CreateShipmentOutput>;",
+        "}"
+      ].join("\n")
+    );
+  });
+
+  it("inlines shared definitions by default", () => {
+    const result = generateTypesFromJsonSchema({
+      create_shipment: { inputSchema: shipment }
+    });
+    expect(result).not.toContain("CreateShipmentInputAddress");
+    expect(result.match(/Two-letter ISO 3166-1 country code/g)).toHaveLength(3);
+  });
+
+  it("inlines definitions that are small or referenced once", () => {
+    const result = generateTypesFromJsonSchema(
+      {
+        tool: {
+          inputSchema: {
+            type: "object",
+            properties: {
+              a: { $ref: "#/definitions/id" },
+              b: { $ref: "#/definitions/id" },
+              home: { $ref: "#/definitions/address" }
+            },
+            definitions: {
+              id: { type: "string", description: "An ID" },
+              address
+            }
+          }
+        }
+      },
+      { refAliases: true }
+    );
+    expect(result).toContain("    /** An ID */\n    a?: string;");
+    expect(result).toContain("    /** A postal address */\n    home?: {");
+    expect(result).not.toContain("ToolInputId");
+    expect(result).not.toContain("ToolInputAddress");
+  });
+
+  it("renders recursive definitions by name", () => {
+    const node: JSONSchema7 = {
+      type: "object",
+      description: "A tree node with a label, optional metadata, and children",
+      properties: {
+        label: { type: "string", description: "Text shown for this node" },
+        metadata: {
+          type: "object",
+          description: "Arbitrary key-value metadata attached to the node",
+          additionalProperties: { type: "string" }
+        },
+        children: {
+          type: "array",
+          description: "Child nodes, rendered in order beneath this node",
+          items: { $ref: "#/$defs/node" }
+        }
+      },
+      required: ["label"]
+    };
+    const schema: JSONSchema7 = {
+      type: "object",
+      properties: { root: { $ref: "#/$defs/node" } },
+      required: ["root"],
+      $defs: { node }
+    };
+
+    expect(jsonSchemaToType(schema, "Tree")).toContain(
+      "children?: Array<unknown>"
+    );
+    const result = generateTypesFromJsonSchema(
+      { render: { inputSchema: schema } },
+      { refAliases: true }
+    );
+    expect(result).toContain("    root: RenderInputNode;");
+    expect(result).toContain("type RenderInputNode = {");
+    expect(result).toContain("    children?: Array<RenderInputNode>;");
+  });
+
+  it("keeps alias names unique across tools and definitions", () => {
+    const result = generateTypesFromJsonSchema(
+      {
+        create: {
+          inputSchema: {
+            type: "object",
+            properties: {
+              a: { $ref: "#/$defs/output" },
+              b: { $ref: "#/$defs/output" },
+              c: { $ref: "#/$defs/Output" },
+              d: { $ref: "#/$defs/Output" }
+            },
+            $defs: { output: address, Output: address }
+          }
+        },
+        create_input: { inputSchema: { type: "object" } }
+      },
+      { refAliases: true }
+    );
+    expect(result).toContain("    a?: CreateInputOutput2;");
+    expect(result).toContain("    c?: CreateInputOutput3;");
+    expect(result).toContain("type CreateInputOutput2 = {");
+    expect(result).toContain("type CreateInputOutput3 = {");
+    expect(result.match(/^type CreateInputOutput = /gm)).toHaveLength(1);
+  });
+
+  it("omits @param lines when paramDocs is false", () => {
+    const result = generateTypesFromJsonSchema(
+      {
+        getWeather: {
+          description: "Get weather for a city",
+          inputSchema: {
+            type: "object",
+            properties: {
+              city: { type: "string", description: "City name" }
+            },
+            required: ["city"]
+          }
+        }
+      },
+      { paramDocs: false }
+    );
+    expect(result).toContain("    /** City name */\n    city: string;");
+    expect(result).not.toContain("@param");
+    expect(result).toContain("\t * Get weather for a city\n\t */");
   });
 });
